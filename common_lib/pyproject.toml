@@ -1,0 +1,6 @@
+[project]
+name = "common_lib"
+version = "0.1.0"
+description = "Shared models and auth utilities for CDS V2"
+requires-python = ">=3.10"
+dependencies = ["pydantic>=2.6","pyjwt>=2.8"]
