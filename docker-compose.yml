@@ -35,6 +35,10 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY}
       - PRIMARY_MODEL=${PRIMARY_MODEL}
       - VALIDATION_MODEL=${VALIDATION_MODEL}
+      - LOG_LEVEL=INFO
+      - LOG_PROMPTS_MODE=preview   # or hash | off | full (dev only)
+      - LOG_RESPONSES_MODE=preview
+      - LOG_PREVIEW_CHARS=600
     networks: [cdsnet]
 
   validation_service:
@@ -73,6 +77,8 @@ services:
       - RAG_URL=http://rag_service:8000
       - REDIS_URL=redis://redis:6379/0
       - JWT_SECRET=${JWT_SECRET}
+      - LOG_LEVEL=INFO
+      - LOG_PREVIEW_CHARS=600
     depends_on:
       - prompt_service
       - model_service

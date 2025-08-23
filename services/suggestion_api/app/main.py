@@ -1,18 +1,32 @@
 import re
+import os, httpx, hashlib, json, redis
 
 from fastapi import FastAPI, Header, HTTPException, Depends
 from pydantic import BaseModel
-from typing import Optional
-import os, httpx, hashlib, json, redis
-from common_lib.common_lib.auth import verify_token
 from typing import Optional, List, Dict
+
+# IMPORTANT: use the correct common_lib import
+from common_lib.common_lib.auth import verify_token
+
+FENCE_START = re.compile(r'^\s*```(?:json)?\s*', re.I)
+FENCE_END   = re.compile(r'\s*```\s*$', re.I)
+
+def coerce_json(text: str):
+    """
+    Accept raw JSON or ```json fenced blocks. Returns parsed dict or raises JSONDecodeError.
+    """
+    t = (text or "").strip()
+    # Strip Markdown code fences if present
+    t = FENCE_START.sub("", t)
+    t = FENCE_END.sub("", t)
+    return json.loads(t)
 
 
 PROMPT_URL = os.getenv("PROMPT_URL", "http://prompt_service:8000")
-MODEL_URL = os.getenv("MODEL_URL", "http://model_service:8000")
-VALID_URL = os.getenv("VALIDATION_URL", "http://validation_service:8000")
-RAG_URL = os.getenv("RAG_URL", "http://rag_service:8000")
-REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0")
+MODEL_URL  = os.getenv("MODEL_URL",  "http://model_service:8000")
+VALID_URL  = os.getenv("VALIDATION_URL", "http://validation_service:8000")
+RAG_URL    = os.getenv("RAG_URL", "http://rag_service:8000")
+REDIS_URL  = os.getenv("REDIS_URL", "redis://redis:6379/0")
 
 ALLOWED_CATEGORIES = ["Radiology", "Cardiology", "Laboratory", "Surgical", "Medicine", "Physiotherapy"]
 
@@ -23,13 +37,11 @@ app = FastAPI(title="Suggestion API", version="0.1.0")
 class SuggestBody(BaseModel):
     emr: dict
     use_rag: bool = False
-    rag_terms: Optional[str] = None  # optional hint for RAG search
+    rag_terms: Optional[str] = None
 
-# NEW: triage request/response
-class OrderTriageBody(BaseModel):
-    orders_text: Optional[str] = None        # e.g., "CT, X ray, US Scan, Blood tests"
-    orders: Optional[List[str]] = None       # or ["CT", "X ray", ...]
-    # if true, skip heuristics and always ask the LLM
+class SingleOrderTriageBody(BaseModel):
+    orders_text: str              # whole last line
+    use_llm_fallback: bool = True
     use_llm_only: bool = False
 
 def auth_dep(authorization: str = Header(...)):
@@ -44,31 +56,8 @@ def cache_key(emr: dict, use_rag: bool, rag_terms: Optional[str]) -> str:
     return hashlib.md5(key.encode()).hexdigest()
 
 def _split_orders(text: str) -> List[str]:
-    # split by comma and remove empty bits
-    return [re.sub(r"\s+", " ", part.strip()).strip() for part in text.split(",") if part.strip()]
-
-def _normalize_name(s: str) -> str:
-    t = s.lower().strip()
-    # common normalizations
-    t = re.sub(r"\bx\s*ray\b", "X-ray", t)
-    t = re.sub(r"\b(us|u\/s|ultra\s*sound|ultrasound)\b", "Ultrasound", t)
-    t = re.sub(r"\bct(\s*scan)?\b", "CT scan", t)
-    t = re.sub(r"\bmri(\s*scan)?\b", "MRI", t)
-    t = re.sub(r"\bblood\s*tests?\b", "Blood tests", t)
-    # Title case final pass except known acronyms
-    final = t
-    # keep acronyms as uppercase if present
-    final = final.replace("ct", "CT").replace("mri", "MRI").replace("ecg", "ECG").replace("ekg", "ECG")
-    # reasonable title casing for non-acronym words
-    words = []
-    for w in final.split():
-        if w in ["CT", "MRI", "ECG", "TSH", "T3", "T4", "CBC"]:
-            words.append(w)
-        elif w == "X-ray":
-            words.append("X-ray")
-        else:
-            words.append(w[:1].upper() + w[1:] if w else w)
-    return " ".join(words).strip()
+    # split by comma; keep non-empty
+    return [re.sub(r"\s+", " ", part.strip()) for part in text.split(",") if part.strip()]
 
 def _preclassify_one(s: str) -> Optional[str]:
     """Return category string or None if unknown."""
@@ -79,7 +68,7 @@ def _preclassify_one(s: str) -> Optional[str]:
         return "Radiology"
 
     # Laboratory
-    if re.search(r"\b(blood\s*test|blood\s*tests|cbc|full\s*blood|fbc|lft|kft|lipid|cholesterol|glucose|sugar|hba1c|urine|tsh|t3|t4|electrolyte|vitamin)\b", t):
+    if re.search(r"\b(blood\s*tests?|cbc|full\s*blood|fbc|lft|kft|lipid|cholesterol|glucose|sugar|hba1c|urine|tsh|t3|t4|electrolyte|vitamin)\b", t):
         return "Laboratory"
 
     # Cardiology
@@ -100,33 +89,42 @@ def _preclassify_one(s: str) -> Optional[str]:
 
     return None
 
-def _preclassify(items: List[str]) -> List[Dict]:
-    results = []
-    for raw in items:
-        normalized = _normalize_name(raw)
-        cat = _preclassify_one(raw)
-        if cat:
-            results.append({
-                "raw": raw,
-                "normalized": normalized,
-                "category": cat,
-                "confidence": 0.9
-            })
-        else:
-            results.append({
-                "raw": raw,
-                "normalized": normalized,
-                "category": None,
-                "confidence": 0.0
-            })
-    return results
+def _score_categories(text: str) -> Dict[str, int]:
+    """
+    Coarse scoring on the entire line to pick ONE category.
+    Combines per-part strong votes + whole-line weak hints.
+    """
+    t = text.lower()
+    scores = {c: 0 for c in ALLOWED_CATEGORIES}
 
-def _extensions_for_item(category: str) -> List[Dict[str, str]]:
-    return [{"valueId": "orderSubCategory", "valueString": category}]
+    # strong votes from comma-separated parts
+    for part in _split_orders(text):
+        cat = _preclassify_one(part)
+        if cat:
+            scores[cat] += 2
+
+    # weak hints on whole line
+    if re.search(r"\b(ct|x\s*[- ]?ray|mri|ultra\s*sound|ultrasound|u\/s|us\s*scan|dexa|bone\s*density)\b", t):
+        scores["Radiology"] += 1
+    if re.search(r"\b(ecg|ekg|echo|echocardiogram|tmt|stress\s*test|holter)\b", t):
+        scores["Cardiology"] += 1
+    if re.search(r"\b(blood\s*tests?|cbc|fbc|full\s*blood|lft|kft|lipid|cholesterol|glucose|sugar|hba1c|urine|tsh|t3|t4|electrolyte|vitamin)\b", t):
+        scores["Laboratory"] += 1
+    if re.search(r"\b(physio|physiotherapy|physical\s*therapy|rehab|rehabilitation|exercise\s*therapy)\b", t):
+        scores["Physiotherapy"] += 1
+    if re.search(r"\b(surgery|operation|biopsy|suturing|suture\s*removal|incision|drainage|dressing\s*change)\b", t):
+        scores["Surgical"] += 1
+    if re.search(r"\b(medicine|medication|prescription|consult|clinic|gp|general\s*physician)\b", t):
+        scores["Medicine"] += 1
+
+    return scores
+
+def _extension_for(category: str) -> Dict[str, str]:
+    return {"valueId": "orderSubCategory", "valueString": category}
 
 @app.get("/health")
 def health():
-    return {"status":"ok","service":"suggestion-api"}
+    return {"status": "ok", "service": "suggestion-api"}
 
 @app.post("/v2/suggestions", dependencies=[Depends(auth_dep)])
 def suggestions(body: SuggestBody):
@@ -143,37 +141,31 @@ def suggestions(body: SuggestBody):
                 res = client.post(f"{RAG_URL}/query", json={"query": q, "k": 4}).json()
                 contexts = [x["text"] for x in res.get("results", [])]
         except Exception:
-            contexts = []  # fail open
+            contexts = []  # fail-open
 
     payload_emr = dict(body.emr)
     if contexts:
         payload_emr["_rag_contexts"] = contexts
 
     with httpx.Client(timeout=120.0) as client:
-        # 1) Build primary prompt
-        pp = client.post(f"{PROMPT_URL}/build", json={"emr": payload_emr}).json()["prompt"]
-        # 2) Call model
+        pp  = client.post(f"{PROMPT_URL}/build", json={"emr": payload_emr}).json()["prompt"]
         raw = client.post(f"{MODEL_URL}/generate", json={"prompt": pp}).json()["content"]
 
-        # 3) Try JSON parse
         try:
             suggestion = json.loads(raw)
         except Exception as e:
-            suggestion = {"error":"Primary model returned non-JSON","raw": raw, "json_error": str(e)}
+            suggestion = {"error": "Primary model returned non-JSON", "raw": raw, "json_error": str(e)}
 
-        # 4) Validate
-        vp = client.post(f"{PROMPT_URL}/build_validation", json={"emr": payload_emr, "suggestion": suggestion}).json()["prompt"]
+        vp  = client.post(f"{PROMPT_URL}/build_validation", json={"emr": payload_emr, "suggestion": suggestion}).json()["prompt"]
         val = client.post(f"{MODEL_URL}/validate", json={"prompt": vp}).json()["content"]
         try:
             vjson = json.loads(val)
         except Exception as e:
-            vjson = {"is_valid": False, "issues":[f"Non-JSON validation output: {str(e)}"], "confidence": 0.0}
-
+            vjson = {"is_valid": False, "issues": [f"Non-JSON validation output: {str(e)}"], "confidence": 0.0}
         suggestion["validation"] = vjson
 
-        # 5) If invalid, try refine once
         if not vjson.get("is_valid", False):
-            rp = client.post(f"{PROMPT_URL}/build_refine", json={
+            rp  = client.post(f"{PROMPT_URL}/build_refine", json={
                 "emr": payload_emr,
                 "original_suggestion": suggestion,
                 "validation_issues": vjson.get("issues", [])
@@ -181,78 +173,73 @@ def suggestions(body: SuggestBody):
             refined_raw = client.post(f"{MODEL_URL}/generate", json={"prompt": rp}).json()["content"]
             try:
                 refined = json.loads(refined_raw)
-                # re-validate
-                vp2 = client.post(f"{PROMPT_URL}/build_validation", json={"emr": payload_emr, "suggestion": refined}).json()["prompt"]
+                vp2  = client.post(f"{PROMPT_URL}/build_validation", json={"emr": payload_emr, "suggestion": refined}).json()["prompt"]
                 val2 = client.post(f"{MODEL_URL}/validate", json={"prompt": vp2}).json()["content"]
                 refined["validation"] = json.loads(val2)
                 suggestion = refined
             except Exception as e:
-                suggestion = {"error":"Refinement failed", "raw": refined_raw, "original": suggestion, "json_error": str(e)}
+                suggestion = {"error": "Refinement failed", "raw": refined_raw, "original": suggestion, "json_error": str(e)}
 
-    r.setex(key, 60*60*12, json.dumps(suggestion))  # 12h TTL
+    r.setex(key, 60*60*12, json.dumps(suggestion))
     return suggestion
 
-# ------------------ NEW: order triage endpoint ------------------
-@app.post("/v2/order/triage", dependencies=[Depends(auth_dep)])
-def order_triage(body: OrderTriageBody):
-    # 1) normalize input list
-    if body.orders_text and body.orders:
-        raise HTTPException(status_code=400, detail="Provide either orders_text or orders, not both.")
-    if not body.orders_text and not body.orders:
-        raise HTTPException(status_code=400, detail="Provide orders_text or orders.")
+# ------------------ SINGLE: order triage ------------------
+@app.post("/v2/order/triage_single", dependencies=[Depends(auth_dep)])
+def order_triage_single(body: SingleOrderTriageBody):
+    text = (body.orders_text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="orders_text is required")
 
-    items = body.orders or _split_orders(body.orders_text or "")
-    if not items:
-        return {"items": [], "message": "No orders detected."}
+    # 1) heuristic score
+    scores = _score_categories(text)
+    top_cat, top_score = max(scores.items(), key=lambda kv: kv[1])
+    peers = [c for c, s in scores.items() if s == top_score]
+    ambiguous = (top_score == 0) or (len(peers) > 1)
 
-    # 2) heuristic preclassification (unless user forces LLM-only)
-    results = [{"raw": it, "normalized": _normalize_name(it), "category": None, "confidence": 0.0} for it in items]
-    if not body.use_llm_only:
-        results = _preclassify(items)
+    reason = f"Heuristic scores={scores}"
+    confidence = 0.75 if not ambiguous and top_score >= 2 else 0.6 if not ambiguous else 0.0
 
-    # 3) find unmatched and call LLM just for those (if any)
-    unmatched = [r for r in results if not r["category"]]
-    if unmatched:
-        with httpx.Client(timeout=60.0) as client:
-            prompt = client.post(
-                f"{PROMPT_URL}/build_order_classifier",
-                json={"items": [u["raw"] for u in unmatched], "allowed_categories": ALLOWED_CATEGORIES}
-            ).json()["prompt"]
+    # 2) LLM fallback if ambiguous and allowed
+    # if ambiguous and body.use_llm_fallback:
+    if body.use_llm_fallback:
+        top_cat = "Medicine"
+        top_score = 0
+        ambiguous = True
+        reason = "LLM-only mode"
+        confidence = 0.0
+        try:
+            with httpx.Client(timeout=45.0) as client:
+                prompt = client.post(
+                    f"{PROMPT_URL}/build_order_classifier_single",
+                    json={"text": text, "allowed_categories": ALLOWED_CATEGORIES}
+                ).json()["prompt"]
 
-            content = client.post(f"{MODEL_URL}/generate", json={"prompt": prompt}).json()["content"]
-            try:
-                model_json = json.loads(content)
-                by_raw = {i["raw"].strip().lower(): i for i in model_json.get("items", [])}
-                for r in results:
-                    if r["category"]:
-                        continue
-                    key = r["raw"].strip().lower()
-                    if key in by_raw:
-                        mapped = by_raw[key]
-                        cat = mapped.get("category")
-                        conf = float(mapped.get("confidence", 0.5))
-                        if cat in ALLOWED_CATEGORIES:
-                            r["category"] = cat
-                            r["confidence"] = max(conf, 0.6)  # ensure not too low
-                        else:
-                            r["category"] = "Medicine"  # safe default
-                            r["confidence"] = 0.4
-                    else:
-                        r["category"] = "Medicine"
-                        r["confidence"] = 0.4
-            except Exception:
-                # if model output was not JSON, fallback
-                for r in results:
-                    if not r["category"]:
-                        r["category"] = "Medicine"
-                        r["confidence"] = 0.3
+                content = client.post(f"{MODEL_URL}/generate", json={"prompt": prompt}).json()["content"]
+                model_json = coerce_json(content)
+                cat = model_json.get("category")
+                conf = float(model_json.get("confidence", 0.6))
+                rsn = model_json.get("reason", "model-chosen")
 
-    # 4) build extensions per item
-    for r in results:
-        r["extensions"] = _extensions_for_item(r["category"])
+                if cat in ALLOWED_CATEGORIES:
+                    top_cat = cat
+                    confidence = max(confidence, conf)
+                    reason = f"LLM fallback: {rsn}"
+                else:
+                    top_cat = "Medicine"
+                    confidence = max(confidence, 0.5)
+                    reason = "LLM returned invalid category; defaulted to Medicine"
+        except Exception:
+            if top_score == 0:
+                top_cat = "Medicine"
+                confidence = 0.5
+                reason = "LLM failed; defaulted to Medicine"
+            else:
+                reason = "LLM failed; kept heuristic choice"
 
-    # 5) return tidy response
+    extension = _extension_for(top_cat)
     return {
-        "items": results,
-        "allowed_categories": ALLOWED_CATEGORIES
+        "category": top_cat,
+        "confidence": confidence,
+        "reason": reason,
+        "extension": extension
     }
